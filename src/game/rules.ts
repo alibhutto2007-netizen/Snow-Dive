@@ -1,4 +1,14 @@
-export type GamePhase = 'title' | 'playing' | 'paused' | 'gameover';
+import type { AbilityId, AbilityRuntimeSlot } from './abilitySystem';
+import { getLevelConfig, type DifficultyTier, type LevelConfig } from './levelConfig';
+import { DEFAULT_VEHICLE_ID, getVehicleById, type VehicleId } from './vehicleSystem';
+
+export type GamePhase =
+  | 'title'
+  | 'playing'
+  | 'paused'
+  | 'level_complete'
+  | 'level_failed'
+  | 'gameover';
 export type GameMode = 'arcade' | 'zen';
 export type UpgradeKey = 'blade' | 'engine' | 'heater' | 'magnet';
 export type SnowCellKind = 'empty' | 'light' | 'deep' | 'golden' | 'obstacle';
@@ -159,9 +169,13 @@ export interface HudSnapshot {
   mode: GameMode;
   shiftIndex: number;
   shiftName: string;
+  levelNumber: number;
+  levelName: string;
+  difficultyTier: DifficultyTier;
   score: number;
   bestScore: number;
   coins: number;
+  inLevelCoins: number;
   clearedCount: number;
   clearableCount: number;
   clearRatio: number;
@@ -176,8 +190,20 @@ export interface HudSnapshot {
   boostRatio: number;
   upgrades: UpgradeState;
   muted: boolean;
-  outcome: 'none' | 'gameover';
+  outcome: 'none' | 'gameover' | 'level_complete' | 'level_failed';
   shiftsCompleted: number;
+  playerLevel: number;
+  playerXp: number;
+  currentLevelXp: number;
+  xpForNextLevel: number;
+  xpProgressRatio: number;
+  selectedVehicleId: VehicleId;
+  abilitySlots: AbilityRuntimeSlot[];
+  starsCollected: number;
+  abilitiesUsedCount: number;
+  optionalObjectiveLabel: string;
+  optionalObjectiveDone: boolean;
+  highestUnlockedLevel: number;
 }
 
 function mulberry32(seed: number): () => number {
@@ -238,22 +264,52 @@ export function purchaseUpgrade(
   };
 }
 
-export function computeTruckStats(upgrades: UpgradeState): TruckStats {
+export function computeTruckStats(
+  upgrades: UpgradeState,
+  vehicleId: VehicleId = DEFAULT_VEHICLE_ID,
+  activeAbilities: readonly AbilityId[] = [],
+): TruckStats {
+  const vehicle = getVehicleById(vehicleId);
   const bladeLvl = Math.max(1, upgrades.blade);
   const engineLvl = Math.max(1, upgrades.engine);
   const heaterLvl = Math.max(1, upgrades.heater);
   const magnetLvl = Math.max(1, upgrades.magnet);
 
+  const hasNitro = activeAbilities.includes('nitro_boost');
+  const hasMegaPlow = activeAbilities.includes('mega_plow');
+  const hasThermal = activeAbilities.includes('thermal_blast');
+  const hasCoinMagnet = activeAbilities.includes('coin_magnet');
+  const hasShield = activeAbilities.includes('snowstorm_shield');
+  const hasTurboRecharge = activeAbilities.includes('turbo_recharge');
+  const hasSuperSweep = activeAbilities.includes('super_sweep');
+
+  const baseHalfWidth = vehicle.bladeHalfWidth + (bladeLvl - 1) * 0.36;
+  const bladeHalfWidth =
+    baseHalfWidth * (hasMegaPlow ? 1.65 : 1) + (hasSuperSweep ? 0.55 : 0);
+
   return {
-    bladeHalfWidth: 1.45 + (bladeLvl - 1) * 0.36,
-    bladeForwardReach: 1.55 + (bladeLvl - 1) * 0.14 + (heaterLvl - 1) * 0.08,
-    maxSpeed: 10.8 + (engineLvl - 1) * 1.45,
-    accel: 24 + (engineLvl - 1) * 4.5,
-    meltPower: 1.05 + (heaterLvl - 1) * 0.55,
-    magnetRadius: 2.8 + (magnetLvl - 1) * 1.65,
-    coinMultiplier: 1 + (magnetLvl - 1) * 0.25,
-    boostCapacity: 100 + (engineLvl - 1) * 18,
-    boostRechargeRate: 24 + (engineLvl - 1) * 5,
+    bladeHalfWidth,
+    bladeForwardReach:
+      1.55 +
+      (bladeLvl - 1) * 0.14 +
+      (heaterLvl - 1) * 0.08 +
+      (hasMegaPlow ? 0.35 : 0) +
+      (hasSuperSweep ? 0.25 : 0),
+    maxSpeed:
+      (vehicle.maxSpeed + (engineLvl - 1) * 1.45) *
+      (hasNitro ? 1.45 : 1) *
+      (hasShield ? 1.3 : 1),
+    accel: (vehicle.accel + (engineLvl - 1) * 4.5) * (hasNitro ? 1.35 : 1),
+    meltPower:
+      (vehicle.meltPower + (heaterLvl - 1) * 0.55) *
+      (hasThermal ? 3.2 : 1) *
+      (hasShield ? 1.45 : 1) *
+      (hasSuperSweep ? 1.6 : 1),
+    magnetRadius: vehicle.magnetRadius + (magnetLvl - 1) * 1.65 + (hasCoinMagnet ? 11.0 : 0),
+    coinMultiplier: (1 + (magnetLvl - 1) * 0.25) * (hasCoinMagnet ? 1.35 : 1),
+    boostCapacity: vehicle.boostCapacity + (engineLvl - 1) * 18,
+    boostRechargeRate:
+      (vehicle.boostRechargeRate + (engineLvl - 1) * 5) * (hasTurboRecharge ? 3.0 : 1),
   };
 }
 
@@ -280,7 +336,11 @@ export function worldToGrid(x: number, z: number): { gx: number; gz: number } {
   };
 }
 
-export function generateShiftLayout(shiftIndex: number): ShiftLayout {
+export function generateShiftLayout(
+  shiftIndex: number,
+  levelConfig?: LevelConfig,
+): ShiftLayout {
+  const cfg = levelConfig ?? getLevelConfig(shiftIndex);
   const rng = mulberry32(shiftIndex * 9973 + 1337);
   const cells: SnowCell[] = [];
 
@@ -355,7 +415,9 @@ export function generateShiftLayout(shiftIndex: number): ShiftLayout {
   const deepCandidates: SnowCell[] = [];
   const goldenCandidates: SnowCell[] = [];
 
-  const deepDensity = Math.min(0.32, 0.14 + (shiftIndex - 1) * 0.04);
+  const deepDensity = levelConfig
+    ? cfg.deepDensity
+    : Math.min(0.32, 0.14 + (shiftIndex - 1) * 0.04);
   const driftPhaseA = rng() * Math.PI * 2;
   const driftPhaseB = rng() * Math.PI * 2;
 
@@ -419,16 +481,17 @@ export function generateShiftLayout(shiftIndex: number): ShiftLayout {
     }
   }
 
-  // Ensure at least 6 golden drifts per shift for exciting combo bursts
-  if (goldenCandidates.length < 6) {
+  // Ensure at least target golden drifts per level/shift for exciting combo bursts
+  const minGolden = Math.max(6, cfg.goldenCount);
+  if (goldenCandidates.length < minGolden) {
     for (const c of cells) {
       if (c.kind === 'light' && Math.hypot(c.x - spawnX, c.z - spawnZ) > 6) {
-        if (rng() < 0.025) {
+        if (rng() < 0.032) {
           c.kind = 'golden';
           c.amount = 1.5;
           c.maxAmount = 1.5;
           goldenCandidates.push(c);
-          if (goldenCandidates.length >= 8) break;
+          if (goldenCandidates.length >= minGolden + 2) break;
         }
       }
     }
@@ -459,7 +522,7 @@ export function generateShiftLayout(shiftIndex: number): ShiftLayout {
 
   return {
     shiftIndex,
-    shiftName: getShiftName(shiftIndex),
+    shiftName: levelConfig ? levelConfig.name : getShiftName(shiftIndex),
     cells,
     totalSnowUnits,
     clearableCount,

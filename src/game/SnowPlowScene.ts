@@ -1,6 +1,14 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import {
+  ABILITY_SLOT_HOTKEYS,
+  getAbilityById,
+  isAbilityUnlocked,
+  type AbilityId,
+  type AbilityRuntimeSlot,
+} from './abilitySystem';
 import { CozyAudioSynth } from './audio';
+import { getLevelConfig, type LevelConfig } from './levelConfig';
 import {
   applyTruckUpgradesVisual,
   createBuildingGroup,
@@ -13,18 +21,29 @@ import {
   type TruckRig,
 } from './models';
 import {
+  completeLevelAndUpdateProfile,
+  createLevelFailedOutcome,
+  evaluateOptionalObjective,
+  getPlayerLevelInfo,
+  purchaseProfileUpgrade,
+  purchaseProfileVehicle,
+  selectProfileVehicle,
+  toggleAbilityInLoadout,
+  type LevelCompleteOutcome,
+  type LevelFailedOutcome,
+  type PlayerProfile,
+} from './progression';
+import {
   COMBO_WINDOW_SEC,
   FEVER_DURATION_SEC,
   GRID_SIZE,
   HALF_WORLD,
   INITIAL_ARCADE_TIME,
-  SHIFT_BONUS_TIME,
   SHIFT_CLEAR_TARGET,
   applyPlowSweep,
   computeTruckStats,
   generateShiftLayout,
   getComboMultiplier,
-  purchaseUpgrade,
   type GameMode,
   type GamePhase,
   type HudSnapshot,
@@ -32,6 +51,12 @@ import {
   type UpgradeKey,
   type UpgradeState,
 } from './rules';
+import {
+  createDefaultProfile,
+  loadPlayerProfile,
+  savePlayerProfile,
+} from './saveSystem';
+import { getVehicleById, type VehicleId } from './vehicleSystem';
 import { ytPlayables } from './ytPlayables';
 
 export interface FloatingPopup {
@@ -46,6 +71,9 @@ export interface SceneCallbacks {
   onHudUpdate: (snapshot: HudSnapshot) => void;
   onPopup: (popup: FloatingPopup) => void;
   onShiftBanner: (title: string, subtitle: string) => void;
+  onProfileUpdate: (profile: PlayerProfile) => void;
+  onLevelComplete: (outcome: LevelCompleteOutcome) => void;
+  onLevelFailed: (outcome: LevelFailedOutcome) => void;
 }
 
 interface ParticleItem {
@@ -98,6 +126,11 @@ export class SnowPlowScene {
   private lastTimeMs = 0;
   private elapsed = 0;
 
+  // Persistent Profile & Level State
+  private profile: PlayerProfile = createDefaultProfile();
+  private currentLevelConfig: LevelConfig = getLevelConfig(1);
+  private levelResolved = false;
+
   // Game state
   private phase: GamePhase = 'title';
   private mode: GameMode = 'arcade';
@@ -106,12 +139,14 @@ export class SnowPlowScene {
   private upgrades: UpgradeState = { blade: 1, engine: 1, heater: 1, magnet: 1 };
   private score = 0;
   private bestScore = 0;
-  private bestShift = 1;
-  private totalSnowClearedAllTime = 0;
-  private coins = 0;
+  private inLevelCoins = 0;
+  private starsCollected = 0;
+  private abilitiesUsedCount = 0;
+  private snowCellsClearedInRun = 0;
   private clearedCount = 0;
   private shiftsCompleted = 0;
   private timeRemaining = INITIAL_ARCADE_TIME;
+  private abilitySlots: AbilityRuntimeSlot[] = [];
 
   // Combo & Fever
   private comboCount = 0;
@@ -138,6 +173,7 @@ export class SnowPlowScene {
   private camLook = new THREE.Vector3(0, 0.5, 2);
 
   // Scene dynamic groups
+  private shadowTex!: THREE.CanvasTexture;
   private truckRig!: TruckRig;
   private worldPropsGroup = new THREE.Group();
   private pickupMeshes = new Map<number, THREE.Group>();
@@ -172,15 +208,23 @@ export class SnowPlowScene {
     this.initRendererAndScene();
     this.initEnvironmentProps();
     this.initPools();
-    this.loadShift(1);
+    this.syncRuntimeFromProfile();
+    this.loadShift(1, this.currentLevelConfig);
     this.bindEvents();
 
-    // Load saved progress from YouTube Playables / localStorage
-    void ytPlayables.loadProgress().then((save) => {
+    // Load saved v2 profile (or safely migrate v1 save)
+    void loadPlayerProfile().then((loadedProfile) => {
       if (this.disposed) return;
-      this.bestScore = save.bestScore;
-      this.bestShift = save.bestShift;
-      this.totalSnowClearedAllTime = save.totalSnowCleared;
+      this.profile = loadedProfile;
+      this.bestScore = loadedProfile.bestScore;
+      this.upgrades = { ...loadedProfile.upgrades };
+      this.currentLevelConfig = getLevelConfig(loadedProfile.highestUnlockedLevel);
+      this.syncRuntimeFromProfile();
+      this.rebuildTruckRig();
+      if (this.phase === 'title') {
+        this.loadShift(this.currentLevelConfig.levelNumber, this.currentLevelConfig);
+      }
+      this.callbacks.onProfileUpdate(this.profile);
       this.pushHud(true);
     });
 
@@ -198,10 +242,11 @@ export class SnowPlowScene {
         }
       },
       onResume: () => {
-        // Keep pause modal until user resumes or auto-resume if desired
+        // Keep pause modal until user resumes
       },
     });
 
+    this.callbacks.onProfileUpdate(this.profile);
     this.pushHud(true);
     this.startLoop();
   }
@@ -292,7 +337,7 @@ export class SnowPlowScene {
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     const cobbleTex = createCobblestoneTexture(maxAniso);
     const snowBump = createSnowBumpTexture();
-    const shadowTex = createRadialSoftTexture('rgba(10, 18, 32, 0.72)', 'rgba(10, 18, 32, 0)');
+    this.shadowTex = createRadialSoftTexture('rgba(10, 18, 32, 0.72)', 'rgba(10, 18, 32, 0)');
 
     // Expansive snowy valley terrain beyond the playable street grid
     const outerGround = new THREE.Mesh(
@@ -362,7 +407,10 @@ export class SnowPlowScene {
     }
 
     // Hero Snowplow Truck
-    this.truckRig = createSnowplowTruck(shadowTex);
+    this.truckRig = createSnowplowTruck(
+      this.shadowTex,
+      getVehicleById(this.profile.selectedVehicle),
+    );
     this.scene.add(this.truckRig.root);
 
     // Dynamic snow cells InstancedMesh (lightweight 7-sided cushions for seamless plush snow blanket)
@@ -455,9 +503,52 @@ export class SnowPlowScene {
     }
   }
 
-  private loadShift(index: number): void {
+  private syncRuntimeFromProfile(): void {
+    this.upgrades = { ...this.profile.upgrades };
+    this.bestScore = Math.max(this.bestScore, this.profile.bestScore);
+    this.abilitySlots = this.profile.abilityLoadout.slice(0, 4).map((id, idx) => {
+      const spec = getAbilityById(id);
+      return {
+        id,
+        hotkey: ABILITY_SLOT_HOTKEYS[idx] ?? 'Q',
+        activeRemaining: 0,
+        cooldownRemaining: 0,
+        durationSec: spec.durationSec,
+        cooldownSec: spec.cooldownSec,
+      };
+    });
+  }
+
+  private getActiveAbilities(): AbilityId[] {
+    const active: AbilityId[] = [];
+    for (const slot of this.abilitySlots) {
+      if (slot.activeRemaining > 0) active.push(slot.id);
+    }
+    return active;
+  }
+
+  private rebuildTruckRig(): void {
+    if (this.truckRig) {
+      this.scene.remove(this.truckRig.root);
+    }
+    this.truckRig = createSnowplowTruck(
+      this.shadowTex,
+      getVehicleById(this.profile.selectedVehicle),
+    );
+    this.truckRig.root.position.set(this.truckX, 0, this.truckZ);
+    this.truckRig.root.rotation.y = this.truckYaw;
+    applyTruckUpgradesVisual(
+      this.truckRig,
+      this.upgrades,
+      this.getActiveAbilities(),
+      this.feverTimer > 0,
+    );
+    this.scene.add(this.truckRig.root);
+  }
+
+  private loadShift(index: number, levelConfig?: LevelConfig): void {
     this.shiftIndex = index;
-    this.layout = generateShiftLayout(index);
+    this.layout = generateShiftLayout(index, levelConfig);
     this.clearedCount = 0;
 
     // Clear previous shift props
@@ -595,27 +686,85 @@ export class SnowPlowScene {
     this.steerAngle = 0;
     this.truckRig.root.position.set(this.truckX, 0, this.truckZ);
     this.truckRig.root.rotation.y = this.truckYaw;
-    applyTruckUpgradesVisual(this.truckRig, this.upgrades);
+    applyTruckUpgradesVisual(
+      this.truckRig,
+      this.upgrades,
+      this.getActiveAbilities(),
+      this.feverTimer > 0,
+    );
   }
 
   // ---- Public API for React Game Shell ----
 
-  public startNewRun(mode: GameMode, fromUserGesture = true): void {
+  public startLevel(levelNumber: number, fromUserGesture = true): void {
     if (fromUserGesture) {
       this.audio.unlock();
     }
-    this.mode = mode;
+    const clampedLevel = Math.max(
+      1,
+      Math.min(Math.round(levelNumber), this.profile.highestUnlockedLevel),
+    );
+    const cfg = getLevelConfig(clampedLevel);
+    this.currentLevelConfig = cfg;
+    this.mode = 'arcade';
     this.phase = 'playing';
+    this.levelResolved = false;
+
     this.score = 0;
-    this.coins = 0;
+    this.inLevelCoins = 0;
+    this.starsCollected = 0;
+    this.abilitiesUsedCount = 0;
+    this.snowCellsClearedInRun = 0;
     this.shiftsCompleted = 0;
-    this.upgrades = { blade: 1, engine: 1, heater: 1, magnet: 1 };
+
+    this.syncRuntimeFromProfile();
+    const stats = computeTruckStats(this.upgrades, this.profile.selectedVehicle);
+
     this.comboCount = 0;
     this.comboTimer = 0;
     this.peakCombo = 1;
     this.feverTimer = 0;
     this.feverCharge = 0;
-    this.boostEnergy = 100;
+    this.boostEnergy = stats.boostCapacity;
+    this.timeRemaining = cfg.timeLimit;
+    this.hitstopTimer = 0;
+    this.trauma = 0;
+    this.clearInputs();
+
+    this.loadShift(cfg.levelNumber, cfg);
+    document.body.dataset.state = 'playing';
+    this.callbacks.onShiftBanner(
+      `LEVEL ${cfg.levelNumber} · ${cfg.name.toUpperCase()}`,
+      `Clear ${Math.round(cfg.targetRatio * 100)}% snow within ${cfg.timeLimit}s!`,
+    );
+    this.pushHud(true);
+  }
+
+  public startZenMode(fromUserGesture = true): void {
+    if (fromUserGesture) {
+      this.audio.unlock();
+    }
+    this.mode = 'zen';
+    this.phase = 'playing';
+    this.levelResolved = false;
+    this.currentLevelConfig = getLevelConfig(1);
+
+    this.score = 0;
+    this.inLevelCoins = 0;
+    this.starsCollected = 0;
+    this.abilitiesUsedCount = 0;
+    this.snowCellsClearedInRun = 0;
+    this.shiftsCompleted = 0;
+
+    this.syncRuntimeFromProfile();
+    const stats = computeTruckStats(this.upgrades, this.profile.selectedVehicle);
+
+    this.comboCount = 0;
+    this.comboTimer = 0;
+    this.peakCombo = 1;
+    this.feverTimer = 0;
+    this.feverCharge = 0;
+    this.boostEnergy = stats.boostCapacity;
     this.timeRemaining = INITIAL_ARCADE_TIME;
     this.hitstopTimer = 0;
     this.trauma = 0;
@@ -623,8 +772,27 @@ export class SnowPlowScene {
 
     this.loadShift(1);
     document.body.dataset.state = 'playing';
-    this.callbacks.onShiftBanner(`SHIFT 1 · ${this.layout.shiftName.toUpperCase()}`, 'Clear 85% snow to advance!');
+    this.callbacks.onShiftBanner(
+      `ZEN PLOW · ${this.layout.shiftName.toUpperCase()}`,
+      'Relax & clear snow at your own pace (No ranked XP)',
+    );
     this.pushHud(true);
+  }
+
+  public startNewRun(mode: GameMode, fromUserGesture = true): void {
+    if (mode === 'zen') {
+      this.startZenMode(fromUserGesture);
+    } else {
+      this.startLevel(this.profile.highestUnlockedLevel, fromUserGesture);
+    }
+  }
+
+  public restartCurrentRun(): void {
+    if (this.mode === 'zen') {
+      this.startZenMode(true);
+    } else {
+      this.startLevel(this.currentLevelConfig.levelNumber, true);
+    }
   }
 
   public setPaused(paused: boolean): void {
@@ -640,10 +808,12 @@ export class SnowPlowScene {
 
   public returnToTitle(): void {
     this.phase = 'title';
+    this.levelResolved = false;
     this.clearInputs();
     this.audio.updateContinuous(0, 0, false);
-    this.upgrades = { blade: 1, engine: 1, heater: 1, magnet: 1 };
-    this.loadShift(1);
+    this.syncRuntimeFromProfile();
+    this.currentLevelConfig = getLevelConfig(this.profile.highestUnlockedLevel);
+    this.loadShift(this.currentLevelConfig.levelNumber, this.currentLevelConfig);
     document.body.dataset.state = 'title';
     this.pushHud(true);
   }
@@ -654,18 +824,142 @@ export class SnowPlowScene {
     this.pushHud(true);
   }
 
-  public buyUpgrade(key: UpgradeKey): void {
-    if (this.phase !== 'playing') return;
+  public buyUpgrade(key: UpgradeKey): boolean {
     this.audio.unlock();
-    const res = purchaseUpgrade(this.upgrades, this.coins, key);
-    if (!res.purchased) return;
-    this.upgrades = res.upgrades;
-    this.coins = res.coins;
-    applyTruckUpgradesVisual(this.truckRig, this.upgrades);
+    const res = purchaseProfileUpgrade(this.profile, key);
+    if (!res.purchased) return false;
+    this.profile = res.profile;
+    this.upgrades = { ...res.profile.upgrades };
+    applyTruckUpgradesVisual(
+      this.truckRig,
+      this.upgrades,
+      this.getActiveAbilities(),
+      this.feverTimer > 0,
+    );
     this.audio.playUpgrade();
-    this.trauma = Math.min(1, this.trauma + 0.25);
-    this.spawnWorldPopup(this.truckX, 2.4, this.truckZ, `${key.toUpperCase()} LV.${this.upgrades[key]}!`, '#fde047');
+    if (this.phase === 'playing') {
+      this.trauma = Math.min(1, this.trauma + 0.25);
+      this.spawnWorldPopup(
+        this.truckX,
+        2.4,
+        this.truckZ,
+        `${key.toUpperCase()} LV.${this.upgrades[key]}!`,
+        '#fde047',
+      );
+    }
+    void savePlayerProfile(this.profile);
+    this.callbacks.onProfileUpdate(this.profile);
     this.pushHud(true);
+    return true;
+  }
+
+  public buyVehicle(vehicleId: VehicleId): boolean {
+    this.audio.unlock();
+    const res = purchaseProfileVehicle(this.profile, vehicleId);
+    if (!res.purchased) return false;
+    this.profile = res.profile;
+    this.rebuildTruckRig();
+    this.audio.playUpgrade();
+    void savePlayerProfile(this.profile);
+    this.callbacks.onProfileUpdate(this.profile);
+    this.pushHud(true);
+    return true;
+  }
+
+  public selectVehicle(vehicleId: VehicleId): void {
+    this.audio.unlock();
+    const next = selectProfileVehicle(this.profile, vehicleId);
+    if (next === this.profile) return;
+    this.profile = next;
+    this.rebuildTruckRig();
+    void savePlayerProfile(this.profile);
+    this.callbacks.onProfileUpdate(this.profile);
+    this.pushHud(true);
+  }
+
+  public toggleAbilitySlot(abilityId: AbilityId): void {
+    this.audio.unlock();
+    const next = toggleAbilityInLoadout(this.profile, abilityId);
+    if (next === this.profile) return;
+    this.profile = next;
+    if (this.phase !== 'playing') {
+      this.syncRuntimeFromProfile();
+    }
+    void savePlayerProfile(this.profile);
+    this.callbacks.onProfileUpdate(this.profile);
+    this.pushHud(true);
+  }
+
+  public activateAbility(slotIndex: number): void {
+    if (this.phase !== 'playing') return;
+    const slot = this.abilitySlots[slotIndex];
+    if (!slot) return;
+    if (slot.cooldownRemaining > 0) return;
+    if (!isAbilityUnlocked(slot.id, this.profile.playerLevel)) return;
+
+    this.audio.unlock();
+    slot.activeRemaining = slot.durationSec;
+    slot.cooldownRemaining = slot.cooldownSec;
+    this.abilitiesUsedCount += 1;
+
+    const active = this.getActiveAbilities();
+    const stats = computeTruckStats(this.upgrades, this.profile.selectedVehicle, active);
+
+    if (slot.id === 'nitro_boost' || slot.id === 'turbo_recharge') {
+      this.boostEnergy = stats.boostCapacity;
+      this.audio.playBoost();
+    } else if (slot.id === 'golden_fever') {
+      this.feverTimer = Math.max(this.feverTimer, slot.durationSec);
+      this.audio.playGoldenBurst();
+    } else if (slot.id === 'super_sweep') {
+      this.triggerSuperSweepShockwave(stats);
+      this.audio.playGoldenBurst();
+    } else {
+      this.audio.playAbilityActivate();
+    }
+
+    const spec = getAbilityById(slot.id);
+    this.trauma = Math.min(1, this.trauma + 0.22);
+    this.spawnWorldPopup(this.truckX, 2.5, this.truckZ, `${spec.name.toUpperCase()}!`, spec.accentColor);
+    applyTruckUpgradesVisual(this.truckRig, this.upgrades, active, this.feverTimer > 0);
+    this.pushHud(true);
+  }
+
+  private triggerSuperSweepShockwave(stats: ReturnType<typeof computeTruckStats>): void {
+    const fwdX = -Math.sin(this.truckYaw);
+    const fwdZ = -Math.cos(this.truckYaw);
+    const radius = 5.4;
+    let clearedNow = 0;
+
+    for (const cell of this.layout.cells) {
+      if (cell.cleared || cell.kind === 'obstacle') continue;
+      if (Math.hypot(cell.x - this.truckX, cell.z - this.truckZ) <= radius) {
+        cell.amount = 0;
+        cell.cleared = true;
+        clearedNow++;
+        this.emitSpray(
+          cell.x,
+          0.5,
+          cell.z,
+          (cell.x - this.truckX) * 1.1 + fwdX * 1.4,
+          3.2 + Math.random() * 2.2,
+          (cell.z - this.truckZ) * 1.1 + fwdZ * 1.4,
+          true,
+        );
+      }
+    }
+
+    if (clearedNow > 0) {
+      this.clearedCount += clearedNow;
+      this.snowCellsClearedInRun += clearedNow;
+      this.comboCount += clearedNow;
+      this.comboTimer = COMBO_WINDOW_SEC;
+      const mult = getComboMultiplier(this.comboCount);
+      if (mult > this.peakCombo) this.peakCombo = mult;
+      this.inLevelCoins += Math.round(clearedNow * 2 * stats.coinMultiplier);
+      this.score += Math.round(clearedNow * 18 * mult);
+      if (this.score > this.bestScore) this.bestScore = this.score;
+    }
   }
 
   public setBoostHeld(held: boolean): void {
@@ -673,7 +967,13 @@ export class SnowPlowScene {
     this.boostBtnHeld = held;
   }
 
+  public setModalOpen(open: boolean): void {
+    this.modalOpen = open;
+  }
+
   // ---- Input & Lifecycle ----
+
+  private modalOpen = false;
 
   private clearInputs(): void {
     this.keysHeld.clear();
@@ -692,9 +992,9 @@ export class SnowPlowScene {
     }
 
     if (this.phase === 'title') {
-      if (code === 'Enter' || code === 'Space') {
+      if (!this.modalOpen && (code === 'Enter' || code === 'Space')) {
         e.preventDefault();
-        this.startNewRun(this.mode);
+        this.startLevel(this.profile.highestUnlockedLevel);
       }
       return;
     }
@@ -704,14 +1004,14 @@ export class SnowPlowScene {
       return;
     }
 
-    if ((code === 'Escape' || code === 'KeyP') && !e.repeat) {
+    if ((code === 'Escape' || code === 'KeyP') && !e.repeat && !this.modalOpen) {
       if (this.phase === 'playing') this.setPaused(true);
       else if (this.phase === 'paused') this.setPaused(false);
       return;
     }
 
     if (code === 'KeyR' && !e.repeat && (this.phase === 'playing' || this.phase === 'paused')) {
-      this.startNewRun(this.mode);
+      this.restartCurrentRun();
       return;
     }
 
@@ -720,6 +1020,10 @@ export class SnowPlowScene {
       if (code === 'Digit2') this.buyUpgrade('engine');
       if (code === 'Digit3') this.buyUpgrade('heater');
       if (code === 'Digit4') this.buyUpgrade('magnet');
+      if (code === 'KeyQ') this.activateAbility(0);
+      if (code === 'KeyE') this.activateAbility(1);
+      if (code === 'KeyF') this.activateAbility(2);
+      if (code === 'KeyC') this.activateAbility(3);
       if (code === 'Space' && this.boostEnergy > 15) {
         this.audio.playBoost();
       }
@@ -794,6 +1098,7 @@ export class SnowPlowScene {
           this.camera.aspect = w / h;
           this.camera.updateProjectionMatrix();
           this.renderer.setSize(w, h);
+          this.renderer.render(this.scene, this.camera);
         }
       }
     });
@@ -900,7 +1205,12 @@ export class SnowPlowScene {
       return;
     }
 
-    if (this.phase === 'paused' || this.phase === 'gameover') {
+    if (
+      this.phase === 'paused' ||
+      this.phase === 'gameover' ||
+      this.phase === 'level_complete' ||
+      this.phase === 'level_failed'
+    ) {
       this.audio.updateContinuous(0, 0, false);
       return;
     }
@@ -912,17 +1222,33 @@ export class SnowPlowScene {
       return;
     }
 
+    // Tick ability cooldowns and durations
+    let visualNeedsSync = false;
+    for (const slot of this.abilitySlots) {
+      if (slot.activeRemaining > 0) {
+        slot.activeRemaining = Math.max(0, slot.activeRemaining - dt);
+        if (slot.activeRemaining === 0) visualNeedsSync = true;
+      }
+      if (slot.cooldownRemaining > 0) {
+        slot.cooldownRemaining = Math.max(0, slot.cooldownRemaining - dt);
+      }
+    }
+
+    const activeAbilities = this.getActiveAbilities();
+
     // Arcade countdown timer
     if (this.mode === 'arcade') {
       this.timeRemaining = Math.max(0, this.timeRemaining - dt);
       if (this.timeRemaining <= 0) {
-        this.finishGameOver();
+        this.resolveLevelFailed();
         return;
       }
     }
 
     // Combo & Fever timers
-    if (this.comboTimer > 0) {
+    if (activeAbilities.includes('super_sweep') && this.comboCount > 0) {
+      this.comboTimer = Math.max(this.comboTimer, COMBO_WINDOW_SEC * 0.8);
+    } else if (this.comboTimer > 0) {
       this.comboTimer = Math.max(0, this.comboTimer - dt);
       if (this.comboTimer <= 0) {
         this.comboCount = 0;
@@ -931,11 +1257,19 @@ export class SnowPlowScene {
 
     if (this.feverTimer > 0) {
       this.feverTimer = Math.max(0, this.feverTimer - dt);
+      if (this.feverTimer === 0) visualNeedsSync = true;
     }
-    const isFever = this.feverTimer > 0;
+    const isFever = this.feverTimer > 0 || activeAbilities.includes('golden_fever');
+    if (visualNeedsSync) {
+      applyTruckUpgradesVisual(this.truckRig, this.upgrades, activeAbilities, isFever);
+    }
 
-    // Truck stats from upgrades
-    const stats = computeTruckStats(this.upgrades);
+    // Truck stats combining selected vehicle + upgrades + active abilities
+    const stats = computeTruckStats(
+      this.upgrades,
+      this.profile.selectedVehicle,
+      activeAbilities,
+    );
 
     // Input direction (screen-relative isometric mapping)
     let inputScreenX = 0;
@@ -1066,8 +1400,8 @@ export class SnowPlowScene {
 
     if (sweep.newlyClearedCells.length > 0) {
       this.clearedCount += sweep.newlyClearedCells.length;
-      this.totalSnowClearedAllTime += sweep.newlyClearedCells.length;
-      this.coins += sweep.coinsEarned;
+      this.snowCellsClearedInRun += sweep.newlyClearedCells.length;
+      this.inLevelCoins += sweep.coinsEarned;
       this.score += sweep.scoreEarned;
       if (this.score > this.bestScore) this.bestScore = this.score;
 
@@ -1147,7 +1481,7 @@ export class SnowPlowScene {
 
         if (p.kind === 'cocoa') {
           const bonusCoins = Math.round(25 * stats.coinMultiplier);
-          this.coins += bonusCoins;
+          this.inLevelCoins += bonusCoins;
           this.score += 180 * comboMult;
           this.comboTimer = COMBO_WINDOW_SEC;
           if (this.mode === 'arcade') {
@@ -1162,8 +1496,9 @@ export class SnowPlowScene {
             '#fb923c',
           );
         } else {
+          this.starsCollected += 1;
           const bonusCoins = Math.round(40 * stats.coinMultiplier);
-          this.coins += bonusCoins;
+          this.inLevelCoins += bonusCoins;
           this.score += 300 * comboMult;
           this.comboTimer = COMBO_WINDOW_SEC;
           this.audio.playGoldenBurst();
@@ -1173,10 +1508,17 @@ export class SnowPlowScene {
       }
     }
 
-    // Check Shift Completion (85% cleared)
-    const clearRatio = this.layout.clearableCount > 0 ? this.clearedCount / this.layout.clearableCount : 0;
-    if (clearRatio >= SHIFT_CLEAR_TARGET) {
-      this.advanceShift();
+    // Check Level Completion (Arcade) or Zen District Rotation
+    const clearRatio =
+      this.layout.clearableCount > 0 ? this.clearedCount / this.layout.clearableCount : 0;
+
+    if (this.mode === 'arcade' && !this.levelResolved) {
+      if (clearRatio >= this.currentLevelConfig.targetRatio && this.timeRemaining > 0) {
+        this.resolveLevelComplete(clearRatio);
+        return;
+      }
+    } else if (this.mode === 'zen' && clearRatio >= SHIFT_CLEAR_TARGET) {
+      this.rotateZenDistrict();
     }
 
     // Update audio & camera
@@ -1226,53 +1568,72 @@ export class SnowPlowScene {
     return { x, z };
   }
 
-  private advanceShift(): void {
+  private rotateZenDistrict(): void {
     this.shiftsCompleted += 1;
-    const shiftBonus = 400 * this.shiftIndex;
-    const coinBonus = 50 + this.shiftIndex * 15;
-    this.score += shiftBonus;
-    this.coins += coinBonus;
-    if (this.score > this.bestScore) this.bestScore = this.score;
-
-    if (this.mode === 'arcade') {
-      this.timeRemaining += SHIFT_BONUS_TIME;
-    }
-
     this.audio.playShiftComplete();
-    this.trauma = 0.45;
+    this.trauma = 0.35;
     const nextIdx = this.shiftIndex + 1;
-    if (nextIdx > this.bestShift) this.bestShift = nextIdx;
-
     this.loadShift(nextIdx);
     this.callbacks.onShiftBanner(
-      `SHIFT ${nextIdx} · ${this.layout.shiftName.toUpperCase()}`,
-      this.mode === 'arcade'
-        ? `+${SHIFT_BONUS_TIME}s Bonus Time · +${coinBonus} Coins!`
-        : `District Cleared! +${coinBonus} Coins`,
+      `ZEN PLOW · ${this.layout.shiftName.toUpperCase()}`,
+      'Fresh snowfall! Enjoy cozy plowing.',
     );
-    void ytPlayables.saveProgress({
-      bestScore: this.bestScore,
-      bestShift: this.bestShift,
-      totalSnowCleared: this.totalSnowClearedAllTime,
-    });
     this.pushHud(true);
   }
 
-  private finishGameOver(): void {
-    this.phase = 'gameover';
+  private resolveLevelComplete(clearRatio: number): void {
+    if (this.levelResolved) return;
+    this.levelResolved = true;
+    this.phase = 'level_complete';
+    this.clearInputs();
+    this.audio.updateContinuous(0, 0, false);
+    this.audio.playShiftComplete();
+
+    const result = completeLevelAndUpdateProfile(this.profile, {
+      levelConfig: this.currentLevelConfig,
+      achievedRatio: clearRatio,
+      timeRemaining: this.timeRemaining,
+      runScore: Math.round(this.score),
+      inLevelCoins: Math.round(this.inLevelCoins),
+      snowCellsClearedInRun: this.snowCellsClearedInRun,
+      peakCombo: this.peakCombo,
+      starsCollected: this.starsCollected,
+      abilitiesUsedCount: this.abilitiesUsedCount,
+    });
+
+    this.profile = result.profile;
+    this.bestScore = this.profile.bestScore;
+    if (result.outcome.leveledUp) {
+      this.audio.playLevelUp();
+    }
+
+    ytPlayables.sendScore(Math.round(this.score));
+    void savePlayerProfile(this.profile);
+
+    document.body.dataset.state = 'level_complete';
+    this.callbacks.onProfileUpdate(this.profile);
+    this.callbacks.onLevelComplete(result.outcome);
+    this.pushHud(true);
+  }
+
+  private resolveLevelFailed(): void {
+    if (this.levelResolved) return;
+    this.levelResolved = true;
+    this.phase = 'level_failed';
     this.clearInputs();
     this.audio.updateContinuous(0, 0, false);
     this.audio.playShiftEnd();
 
-    if (this.score > this.bestScore) this.bestScore = this.score;
-    ytPlayables.sendScore(this.score);
-    void ytPlayables.saveProgress({
-      bestScore: this.bestScore,
-      bestShift: this.bestShift,
-      totalSnowCleared: this.totalSnowClearedAllTime,
-    });
+    const clearable = Math.max(1, this.layout.clearableCount);
+    const achievedRatio = Math.min(1, this.clearedCount / clearable);
+    const failedOutcome = createLevelFailedOutcome(
+      this.currentLevelConfig,
+      achievedRatio,
+      Math.round(this.score),
+    );
 
-    document.body.dataset.state = 'gameover';
+    document.body.dataset.state = 'level_failed';
+    this.callbacks.onLevelFailed(failedOutcome);
     this.pushHud(true);
   }
 
@@ -1440,32 +1801,80 @@ export class SnowPlowScene {
     if (force) {
       this.lastHudPushTime = performance.now();
     }
-    const stats = computeTruckStats(this.upgrades);
+    const activeAbilities = this.getActiveAbilities();
+    const stats = computeTruckStats(
+      this.upgrades,
+      this.profile.selectedVehicle,
+      activeAbilities,
+    );
     const clearable = Math.max(1, this.layout.clearableCount);
+    const clearRatio = Math.min(1, this.clearedCount / clearable);
+    const targetRatio =
+      this.mode === 'zen' ? SHIFT_CLEAR_TARGET : this.currentLevelConfig.targetRatio;
+    const levelInfo = getPlayerLevelInfo(this.profile.xp);
+
+    const objDone =
+      this.mode === 'arcade' &&
+      evaluateOptionalObjective(this.currentLevelConfig, {
+        levelConfig: this.currentLevelConfig,
+        achievedRatio: clearRatio,
+        timeRemaining: this.timeRemaining,
+        runScore: Math.round(this.score),
+        inLevelCoins: Math.round(this.inLevelCoins),
+        snowCellsClearedInRun: this.snowCellsClearedInRun,
+        peakCombo: this.peakCombo,
+        starsCollected: this.starsCollected,
+        abilitiesUsedCount: this.abilitiesUsedCount,
+      });
+
     this.callbacks.onHudUpdate({
       phase: this.phase,
       mode: this.mode,
       shiftIndex: this.shiftIndex,
       shiftName: this.layout.shiftName,
+      levelNumber: this.currentLevelConfig.levelNumber,
+      levelName: this.currentLevelConfig.name,
+      difficultyTier: this.currentLevelConfig.difficultyTier,
       score: Math.round(this.score),
-      bestScore: Math.round(this.bestScore),
-      coins: Math.round(this.coins),
+      bestScore: Math.round(this.profile.bestScore),
+      coins: Math.round(this.profile.coins),
+      inLevelCoins: Math.round(this.inLevelCoins),
       clearedCount: this.clearedCount,
       clearableCount: clearable,
-      clearRatio: Math.min(1, this.clearedCount / clearable),
-      targetRatio: SHIFT_CLEAR_TARGET,
+      clearRatio,
+      targetRatio,
       timeRemaining: Math.ceil(this.timeRemaining),
       comboCount: this.comboCount,
       comboMultiplier: getComboMultiplier(this.comboCount),
       comboTimerRatio: this.comboTimer / COMBO_WINDOW_SEC,
       peakCombo: this.peakCombo,
-      feverRatio: this.feverTimer > 0 ? this.feverTimer / FEVER_DURATION_SEC : this.feverCharge,
-      isFever: this.feverTimer > 0,
+      feverRatio:
+        this.feverTimer > 0 ? this.feverTimer / FEVER_DURATION_SEC : this.feverCharge,
+      isFever: this.feverTimer > 0 || activeAbilities.includes('golden_fever'),
       boostRatio: Math.min(1, this.boostEnergy / stats.boostCapacity),
       upgrades: { ...this.upgrades },
       muted: this.audio.isMuted(),
-      outcome: this.phase === 'gameover' ? 'gameover' : 'none',
+      outcome:
+        this.phase === 'level_complete'
+          ? 'level_complete'
+          : this.phase === 'level_failed'
+            ? 'level_failed'
+            : this.phase === 'gameover'
+              ? 'gameover'
+              : 'none',
       shiftsCompleted: this.shiftsCompleted,
+      playerLevel: levelInfo.level,
+      playerXp: levelInfo.totalXp,
+      currentLevelXp: levelInfo.currentLevelXp,
+      xpForNextLevel: levelInfo.xpForNextLevel,
+      xpProgressRatio: levelInfo.progressRatio,
+      selectedVehicleId: this.profile.selectedVehicle,
+      abilitySlots: this.abilitySlots.map((s) => ({ ...s })),
+      starsCollected: this.starsCollected,
+      abilitiesUsedCount: this.abilitiesUsedCount,
+      optionalObjectiveLabel: this.currentLevelConfig.optionalObjective.label,
+      optionalObjectiveDone: objDone,
+      highestUnlockedLevel: this.profile.highestUnlockedLevel,
     });
   }
 
